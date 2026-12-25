@@ -30,8 +30,8 @@ This repository contains a Telegram bot built to run on Cloudflare Workers in Ty
 1. Clone the repository:
 
    ```bash
-   git clone https://github.com/bitwisebro/telegram-bot-worker-demo.git
-   cd telegram-bot-worker-demo
+   git clone https://github.com/janigaurav/Serverless-Telegram-Bot.git
+   cd Serverless-Telegram-Bot
    ```
 
 2. Install dependencies:
