@@ -1,13 +1,20 @@
 import {
   TelegramApiResponse,
+  TelegramBotCommand,
   TelegramFileResult,
-  TelegramInlineKeyboardMarkup,
   TelegramForceReply,
+  TelegramInlineKeyboardMarkup,
+  TelegramInlineQueryResultArticle,
+  TelegramParseMode,
 } from './types';
 
-/**
- * Builds a URL to call the Telegram Bot API.
- */
+export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
+
+export interface SendMessageOptions {
+  parseMode?: TelegramParseMode;
+  replyMarkup?: TelegramInlineKeyboardMarkup | TelegramForceReply;
+}
+
 export function getTelegramApiUrl(
   token: string,
   methodName: string,
@@ -24,98 +31,160 @@ export function getTelegramApiUrl(
   return url.toString();
 }
 
-/**
- * Sends a plain text message to a specific Telegram chat.
- * https://core.telegram.org/bots/api#sendmessage
- */
+export function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export function splitMessage(text: string, maxLength = TELEGRAM_MAX_MESSAGE_LENGTH): string[] {
+  if (text.length <= maxLength) return [text];
+
+  const chunks: string[] = [];
+  let remaining = text;
+
+  while (remaining.length > maxLength) {
+    let splitAt = remaining.lastIndexOf('\n\n', maxLength);
+    if (splitAt <= 0) splitAt = remaining.lastIndexOf('\n', maxLength);
+    if (splitAt <= 0) splitAt = remaining.lastIndexOf(' ', maxLength);
+    if (splitAt <= 0) splitAt = maxLength;
+
+    chunks.push(remaining.slice(0, splitAt).trimEnd());
+    remaining = remaining.slice(splitAt).trimStart();
+  }
+
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
+function truncateForEdit(text: string, maxLength = TELEGRAM_MAX_MESSAGE_LENGTH): string {
+  if (text.length <= maxLength) return text;
+  const suffix = '\n…';
+  return `${text.slice(0, maxLength - suffix.length).trimEnd()}${suffix}`;
+}
+
+function isMessageNotModified(res: TelegramApiResponse): boolean {
+  return (
+    !res.ok &&
+    res.error_code === 400 &&
+    typeof res.description === 'string' &&
+    res.description.toLowerCase().includes('message is not modified')
+  );
+}
+
+async function postTelegramJson<T = unknown>(
+  token: string,
+  methodName: string,
+  body: Record<string, unknown>
+): Promise<TelegramApiResponse<T>> {
+  const res = await fetch(`https://api.telegram.org/bot${token}/${methodName}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return (await res.json()) as TelegramApiResponse<T>;
+}
+
+export async function sendMessage(
+  token: string,
+  chatId: number,
+  text: string,
+  options: SendMessageOptions = {}
+): Promise<TelegramApiResponse> {
+  const chunks = splitMessage(text);
+  let lastResponse: TelegramApiResponse = { ok: false, description: 'Empty message' };
+
+  for (let i = 0; i < chunks.length; i++) {
+    const isLast = i === chunks.length - 1;
+    const body: Record<string, unknown> = {
+      chat_id: chatId,
+      text: chunks[i],
+    };
+    if (options.parseMode) body.parse_mode = options.parseMode;
+    if (isLast && options.replyMarkup) body.reply_markup = options.replyMarkup;
+
+    lastResponse = await postTelegramJson(token, 'sendMessage', body);
+  }
+
+  return lastResponse;
+}
+
+// Uses POST so long Unicode sloks never hit URL length limits.
 export async function sendPlainText(
   token: string,
   chatId: number,
-  text: string
+  text: string,
+  parseMode?: TelegramParseMode
 ): Promise<TelegramApiResponse> {
-  const url = getTelegramApiUrl(token, 'sendMessage', {
-    chat_id: chatId,
-    text,
-  });
-  const res = await fetch(url);
-  return (await res.json()) as TelegramApiResponse;
+  return sendMessage(token, chatId, text, { parseMode });
 }
 
-/**
- * Sends a message with custom reply markup (e.g. InlineKeyboardMarkup or ForceReply).
- */
 export async function sendMessageWithMarkup(
   token: string,
   chatId: number,
   text: string,
-  replyMarkup: TelegramInlineKeyboardMarkup | TelegramForceReply
+  replyMarkup: TelegramInlineKeyboardMarkup | TelegramForceReply,
+  parseMode?: TelegramParseMode
 ): Promise<TelegramApiResponse> {
-  const url = `https://api.telegram.org/bot${token}/sendMessage`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text,
-      reply_markup: replyMarkup,
-    }),
-  });
-  return (await res.json()) as TelegramApiResponse;
+  return sendMessage(token, chatId, text, { replyMarkup, parseMode });
 }
 
-/**
- * Edits text and reply markup of an existing message.
- * https://core.telegram.org/bots/api#editmessagetext
- */
 export async function editMessageText(
   token: string,
   chatId: number,
   messageId: number,
   text: string,
-  replyMarkup?: TelegramInlineKeyboardMarkup
+  replyMarkup?: TelegramInlineKeyboardMarkup,
+  parseMode?: TelegramParseMode
 ): Promise<TelegramApiResponse> {
-  const url = `https://api.telegram.org/bot${token}/editMessageText`;
   const body: Record<string, unknown> = {
     chat_id: chatId,
     message_id: messageId,
-    text,
+    text: truncateForEdit(text),
   };
-  if (replyMarkup) {
-    body.reply_markup = replyMarkup;
+  if (replyMarkup) body.reply_markup = replyMarkup;
+  if (parseMode) body.parse_mode = parseMode;
+
+  const res = await postTelegramJson(token, 'editMessageText', body);
+  // Telegram returns 400 when a user taps a button rendering identical text and markup.
+  if (isMessageNotModified(res)) {
+    return { ok: true };
   }
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  return (await res.json()) as TelegramApiResponse;
+  return res;
 }
 
-/**
- * Answers a callback query to dismiss the button loading spinner.
- * https://core.telegram.org/bots/api#answercallbackquery
- */
 export async function answerCallbackQuery(
   token: string,
   callbackQueryId: string,
   text?: string
 ): Promise<TelegramApiResponse> {
-  const url = `https://api.telegram.org/bot${token}/answerCallbackQuery`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      callback_query_id: callbackQueryId,
-      text,
-    }),
-  });
-  return (await res.json()) as TelegramApiResponse;
+  const body: Record<string, unknown> = { callback_query_id: callbackQueryId };
+  if (text) body.text = text;
+  return postTelegramJson(token, 'answerCallbackQuery', body);
 }
 
-/**
- * Retrieves file information from Telegram by file_id.
- * https://core.telegram.org/bots/api#getfile
- */
+export async function answerInlineQuery(
+  token: string,
+  inlineQueryId: string,
+  results: TelegramInlineQueryResultArticle[],
+  cacheTime = 300
+): Promise<TelegramApiResponse> {
+  return postTelegramJson(token, 'answerInlineQuery', {
+    inline_query_id: inlineQueryId,
+    results,
+    cache_time: cacheTime,
+  });
+}
+
+export async function setMyCommands(
+  token: string,
+  commands: TelegramBotCommand[]
+): Promise<TelegramApiResponse> {
+  return postTelegramJson(token, 'setMyCommands', { commands });
+}
+
 export async function getFile(
   token: string,
   fileId: string
@@ -125,59 +194,45 @@ export async function getFile(
   return (await res.json()) as TelegramApiResponse<TelegramFileResult>;
 }
 
-/**
- * Returns the upstream download URL for a file stored on Telegram servers.
- * NOTE: This URL contains the bot token and must only be used internally by the server
- * to fetch files from Telegram. Never expose this URL directly to users.
- */
+// Upstream URL embeds the bot token; never expose it to users.
 export function getFileDownloadUrl(token: string, filePath: string): string {
-  return `https://api.telegram.org/file/bot${token}/${filePath}`;
+  const encodedPath = filePath
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+  return `https://api.telegram.org/file/bot${token}/${encodedPath}`;
 }
 
-/**
- * Returns the proxy download URL hosted on the worker for a file.
- * This URL is safe to share with users because it does not expose the bot token,
- * and preserves the user's original file name in the URL path.
- */
 export function getProxyFileDownloadUrl(
   baseUrl: string,
   filePath: string,
-  fileName?: string
+  fileName?: string,
+  signature?: { exp: number; sig: string }
 ): string {
   const cleanBase = baseUrl ? baseUrl.replace(/\/+$/, '') : '';
   const cleanPath = filePath.replace(/^\/+/, '');
   const prefix = cleanBase ? `${cleanBase}/file/${cleanPath}` : `/file/${cleanPath}`;
-  if (fileName) {
-    const cleanFileName = encodeURIComponent(fileName.trim());
-    return `${prefix}/${cleanFileName}`;
-  }
-  return prefix;
+  const pathUrl = fileName ? `${prefix}/${encodeURIComponent(fileName.trim())}` : prefix;
+
+  if (!signature) return pathUrl;
+  return `${pathUrl}?exp=${encodeURIComponent(String(signature.exp))}&sig=${encodeURIComponent(signature.sig)}`;
 }
 
-/**
- * Sets the webhook for Telegram to deliver updates to this worker.
- * https://core.telegram.org/bots/api#setwebhook
- */
 export async function setWebhook(
   token: string,
   webhookUrl: string,
   secretToken?: string
 ): Promise<TelegramApiResponse> {
-  const params: Record<string, string | undefined> = { url: webhookUrl };
-  if (secretToken) {
-    params.secret_token = secretToken;
-  }
-  const url = getTelegramApiUrl(token, 'setWebhook', params);
-  const res = await fetch(url);
-  return (await res.json()) as TelegramApiResponse;
+  const body: Record<string, unknown> = { url: webhookUrl };
+  if (secretToken) body.secret_token = secretToken;
+  return postTelegramJson(token, 'setWebhook', body);
 }
 
-/**
- * Removes the currently registered webhook.
- * https://core.telegram.org/bots/api#deletewebhook
- */
-export async function deleteWebhook(token: string): Promise<TelegramApiResponse> {
-  const url = getTelegramApiUrl(token, 'setWebhook', { url: '' });
-  const res = await fetch(url);
-  return (await res.json()) as TelegramApiResponse;
+export async function deleteWebhook(
+  token: string,
+  dropPendingUpdates = false
+): Promise<TelegramApiResponse> {
+  return postTelegramJson(token, 'deleteWebhook', {
+    drop_pending_updates: dropPendingUpdates,
+  });
 }
