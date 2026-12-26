@@ -1,8 +1,11 @@
 export interface Env {
   TOKEN?: string;
   SECRET?: string;
+  ADMIN_SECRET?: string;
   WORKER_URL?: string;
 }
+
+export type TelegramParseMode = 'HTML' | 'MarkdownV2' | 'Markdown';
 
 export interface TelegramUser {
   id: number;
@@ -22,12 +25,51 @@ export interface TelegramChat {
   last_name?: string;
 }
 
-export interface TelegramDocument {
+export interface TelegramFileBase {
   file_id: string;
   file_unique_id: string;
+  file_size?: number;
+}
+
+export interface TelegramDocument extends TelegramFileBase {
   file_name?: string;
   mime_type?: string;
-  file_size?: number;
+}
+
+export interface TelegramPhotoSize extends TelegramFileBase {
+  width: number;
+  height: number;
+}
+
+export interface TelegramAudio extends TelegramFileBase {
+  duration: number;
+  file_name?: string;
+  mime_type?: string;
+  title?: string;
+}
+
+export interface TelegramVideo extends TelegramFileBase {
+  width: number;
+  height: number;
+  duration: number;
+  file_name?: string;
+  mime_type?: string;
+}
+
+export interface TelegramVoice extends TelegramFileBase {
+  duration: number;
+  mime_type?: string;
+}
+
+export interface TelegramVideoNote extends TelegramFileBase {
+  length: number;
+  duration: number;
+}
+
+export interface TelegramSticker extends TelegramFileBase {
+  width: number;
+  height: number;
+  emoji?: string;
 }
 
 export interface TelegramMessage {
@@ -37,6 +79,12 @@ export interface TelegramMessage {
   date: number;
   text?: string;
   document?: TelegramDocument;
+  photo?: TelegramPhotoSize[];
+  audio?: TelegramAudio;
+  video?: TelegramVideo;
+  voice?: TelegramVoice;
+  video_note?: TelegramVideoNote;
+  sticker?: TelegramSticker;
   caption?: string;
   reply_to_message?: TelegramMessage;
   [key: string]: unknown;
@@ -50,6 +98,31 @@ export interface TelegramCallbackQuery {
   chat_instance?: string;
   data?: string;
   game_short_name?: string;
+}
+
+export interface TelegramInlineQuery {
+  id: string;
+  from: TelegramUser;
+  query: string;
+  offset: string;
+  chat_type?: string;
+}
+
+export interface TelegramInlineQueryResultArticle {
+  type: 'article';
+  id: string;
+  title: string;
+  description?: string;
+  input_message_content: {
+    message_text: string;
+    parse_mode?: TelegramParseMode;
+  };
+  reply_markup?: TelegramInlineKeyboardMarkup;
+}
+
+export interface TelegramBotCommand {
+  command: string;
+  description: string;
 }
 
 export interface TelegramInlineKeyboardButton {
@@ -75,6 +148,7 @@ export interface TelegramUpdate {
   channel_post?: TelegramMessage;
   edited_channel_post?: TelegramMessage;
   callback_query?: TelegramCallbackQuery;
+  inline_query?: TelegramInlineQuery;
   [key: string]: unknown;
 }
 
