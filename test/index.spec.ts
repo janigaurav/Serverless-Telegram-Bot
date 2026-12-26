@@ -1,762 +1,746 @@
 import { env, createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import worker from '../src';
 import {
-  prepareSlokToSend,
+  TOTAL_VERSES,
+  getAdjacentVerse,
   getRandomChapterAndVerse,
   isValidChapterAndVerse,
-  CHAPTER_VERSE_COUNTS,
   parseChapterAndVerse,
+  parseChapterOnly,
+  parseCommand,
   parseVerseOnly,
+  prepareSlokToSend,
 } from '../src/slok';
 import {
   getChapterKeyboard,
-  getVerseKeyboard,
   getHelpKeyboard,
-  getHelpMessage,
-  setUserChapter,
-  getUserChapter,
-  clearUserSession,
-  onCallbackQuery,
-  onMessage,
-  handleFileDownload,
-  getWorkerBaseUrl,
-} from '../src/index';
+  getSlokKeyboard,
+  getVerseKeyboard,
+} from '../src/keyboards';
 import {
-  getTelegramApiUrl,
+  SESSION_TTL_MS,
+  clearUserSession,
+  getUserChapter,
+  getUserTransliteration,
+  setUserChapter,
+  setUserTransliteration,
+} from '../src/session';
+import { getHelpMessage, onCallbackQuery, onInlineQuery, onMessage } from '../src/handlers';
+import { getWorkerBaseUrl } from '../src/index';
+import {
+  MAX_TELEGRAM_FILE_SIZE,
+  encodeRfc5987,
+  extractMedia,
+  handleFileDownload,
+  isValidTelegramFilePath,
+  signFilePath,
+  timingSafeEqual,
+  verifyFileSignature,
+} from '../src/proxy';
+import {
+  deleteWebhook,
+  editMessageText,
+  escapeHtml,
   getFileDownloadUrl,
   getProxyFileDownloadUrl,
+  getTelegramApiUrl,
+  sendPlainText,
+  splitMessage,
 } from '../src/telegram';
 import { VedicSlokResponse } from '../src/types';
 
-describe('Telegram Bot Worker', () => {
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+const SAMPLE_SLOK: VedicSlokResponse = {
+  chapter: 2,
+  verse: 47,
+  slok: 'कर्मण्येवाधिकारस्ते मा फलेषु कदाचन।',
+  transliteration: 'karmaṇy evādhikāras te mā phaleṣu kadācana',
+  tej: { ht: 'कर्म करने में ही तुम्हारा अधिकार है, फल में कभी नहीं।' },
+  gambir: {
+    et: 'You have a right to perform your prescribed duty, but you are not entitled to the fruits of action.',
+  },
+};
+
+function mockFetch(
+  handler: (url: string, init?: RequestInit) => Response | Promise<Response>
+) {
+  return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    return handler(urlStr, init);
+  });
+}
+
+describe('Worker router and webhook security', () => {
   it('returns 404 for unhandled paths', async () => {
-    const request = new Request('http://example.com/unknown-route');
     const ctx = createExecutionContext();
-    const response = await worker.fetch(request, env, ctx);
+    const res = await worker.fetch(new Request('http://example.com/unknown-route'), env, ctx);
     await waitOnExecutionContext(ctx);
-
-    expect(response.status).toBe(404);
-    expect(await response.text()).toBe('No handler for this request');
+    expect(res.status).toBe(404);
   });
 
-  it('rejects webhook requests with 403 if secret is invalid', async () => {
-    const request = new Request('http://example.com/', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Telegram-Bot-Api-Secret-Token': 'wrong-secret',
-      },
-      body: JSON.stringify({ update_id: 123 }),
-    });
-
+  it('returns JSON health check on GET /', async () => {
     const ctx = createExecutionContext();
-    const testEnv = { ...env, SECRET: 'my-expected-secret' };
-    const response = await worker.fetch(request, testEnv, ctx);
+    const res = await worker.fetch(new Request('http://example.com/'), env, ctx);
     await waitOnExecutionContext(ctx);
-
-    expect(response.status).toBe(403);
-    expect(await response.text()).toBe('Unauthorized');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('application/json');
+    expect(await res.json()).toEqual({ ok: true, status: 'running' });
   });
 
-  it('accepts webhook requests with 200 if secret matches', async () => {
-    const request = new Request('http://example.com/', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Telegram-Bot-Api-Secret-Token': 'my-secret',
-      },
-      body: JSON.stringify({
-        update_id: 1,
-        message: {
-          message_id: 10,
-          chat: { id: 12345, type: 'private' },
-          date: 1600000000,
-          text: '/help',
-        },
+  it('returns 405 for unsupported webhook HTTP methods', async () => {
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request('http://example.com/', { method: 'DELETE' }),
+      { ...env, SECRET: 's' },
+      ctx
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(405);
+  });
+
+  it('fails closed with 500 if SECRET is missing on POST /', async () => {
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request('http://example.com/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ update_id: 1 }),
       }),
-    });
-
-    const ctx = createExecutionContext();
-    const testEnv = { ...env, SECRET: 'my-secret', TOKEN: 'mock-token' };
-
-    // Mock fetch for telegram API call
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockImplementation(async (url: string | URL | Request) => {
-      const urlStr = url.toString();
-      if (urlStr.includes('api.telegram.org')) {
-        return new Response(JSON.stringify({ ok: true, result: {} }));
-      }
-      return originalFetch(url);
-    });
-
-    try {
-      const response = await worker.fetch(request, testEnv, ctx);
-      await waitOnExecutionContext(ctx);
-
-      expect(response.status).toBe(200);
-      expect(await response.text()).toBe('Ok');
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
-
-  it('handles bad JSON payload with 400', async () => {
-    const testSecret = 'test-secret';
-    const testEnv = { ...env, SECRET: testSecret };
-    const request = new Request('http://example.com/', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Telegram-Bot-Api-Secret-Token': testSecret,
-      },
-      body: 'invalid-json',
-    });
-
-    const ctx = createExecutionContext();
-    const response = await worker.fetch(request, testEnv, ctx);
+      { ...env, SECRET: '' },
+      ctx
+    );
     await waitOnExecutionContext(ctx);
-
-    expect(response.status).toBe(400);
-    expect(await response.text()).toBe('Bad Request');
-  });
-});
-
-describe('Slok Utilities', () => {
-  it('generates random chapter between 1 and 18 within valid verse bounds', () => {
-    for (let i = 0; i < 50; i++) {
-      const { chapter, verse } = getRandomChapterAndVerse();
-      expect(chapter).toBeGreaterThanOrEqual(1);
-      expect(chapter).toBeLessThanOrEqual(18);
-
-      const maxVerse = CHAPTER_VERSE_COUNTS[chapter - 1];
-      expect(verse).toBeGreaterThanOrEqual(1);
-      expect(verse).toBeLessThanOrEqual(maxVerse);
-    }
+    expect(res.status).toBe(500);
   });
 
-  it('validates chapter and verse numbers properly', () => {
-    expect(isValidChapterAndVerse(1, 1)).toBe(true);
-    expect(isValidChapterAndVerse(2, 47)).toBe(true);
-    expect(isValidChapterAndVerse(18, 78)).toBe(true);
-
-    // Invalid chapters
-    expect(isValidChapterAndVerse(0, 1)).toBe(false);
-    expect(isValidChapterAndVerse(19, 1)).toBe(false);
-
-    // Invalid verses
-    expect(isValidChapterAndVerse(1, 0)).toBe(false);
-    expect(isValidChapterAndVerse(1, 48)).toBe(false); // Chapter 1 has 47 verses
-    expect(isValidChapterAndVerse(2, 73)).toBe(false); // Chapter 2 has 72 verses
-  });
-
-  it('formats slok message with Hindi and English translations', () => {
-    const mockSlok: VedicSlokResponse = {
-      chapter: 2,
-      verse: 47,
-      slok: 'कर्मण्येवाधिकारस्ते मा फलेषु कदाचन।',
-      tej: { ht: 'कर्म करने में ही तुम्हारा अधिकार है, फल में कभी नहीं।' },
-      gambir: { et: 'You have a right to perform your prescribed duty, but you are not entitled to the fruits of action.' },
-    };
-
-    const formatted = prepareSlokToSend(mockSlok);
-    expect(formatted).toContain('Chapter: 2');
-    expect(formatted).toContain('Verse: 47');
-    expect(formatted).toContain('कर्मण्येवाधिकारस्ते');
-    expect(formatted).toContain('Hindi Translation:');
-    expect(formatted).toContain('English Translation:');
-    expect(formatted).toContain('Hare Krishna!!');
-  });
-
-  it('generates an inline keyboard for 18 chapters', () => {
-    const keyboard = getChapterKeyboard();
-    expect(keyboard.length).toBe(5); // 4 + 4 + 4 + 4 + 2 rows = 18 total
-    const totalButtons = keyboard.reduce((sum, row) => sum + row.length, 0);
-    expect(totalButtons).toBe(18);
-    expect(keyboard[0][0]).toEqual({ text: 'Ch 1', callback_data: 'ch_1' });
-    expect(keyboard[4][1]).toEqual({ text: 'Ch 18', callback_data: 'ch_18' });
-  });
-
-  it('generates verse keyboard for a given chapter with a back button', () => {
-    // Chapter 1 has 47 verses
-    const kb1 = getVerseKeyboard(1);
-    const totalButtons1 = kb1.reduce((sum, row) => sum + row.length, 0);
-    expect(totalButtons1).toBe(48); // 47 verses + 1 back button
-    expect(kb1[0][0]).toEqual({ text: '1', callback_data: 'v_1_1' });
-    expect(kb1[kb1.length - 1][0]).toEqual({
-      text: '« Back to Chapters',
-      callback_data: 'back_to_chapters',
-    });
-
-    // Chapter 2 has 72 verses
-    const kb2 = getVerseKeyboard(2);
-    const totalButtons2 = kb2.reduce((sum, row) => sum + row.length, 0);
-    expect(totalButtons2).toBe(73); // 72 verses + 1 back button
-    expect(kb2[0][0]).toEqual({ text: '1', callback_data: 'v_2_1' });
-  });
-
-  it('correctly parses chapter and verse from various input formats', () => {
-    expect(parseChapterAndVerse('2 47')).toEqual({ chapter: 2, verse: 47 });
-    expect(parseChapterAndVerse('2:47')).toEqual({ chapter: 2, verse: 47 });
-    expect(parseChapterAndVerse('2, 47')).toEqual({ chapter: 2, verse: 47 });
-    expect(parseChapterAndVerse('2.47')).toEqual({ chapter: 2, verse: 47 });
-    expect(parseChapterAndVerse('2-47')).toEqual({ chapter: 2, verse: 47 });
-    expect(parseChapterAndVerse('chapter 2 verse 47')).toEqual({ chapter: 2, verse: 47 });
-    expect(parseChapterAndVerse('ch 2 v 47')).toEqual({ chapter: 2, verse: 47 });
-    expect(parseChapterAndVerse('ch. 2, slok 47')).toEqual({ chapter: 2, verse: 47 });
-
-    // Invalid formats
-    expect(parseChapterAndVerse('hello')).toBeNull();
-    expect(parseChapterAndVerse('47')).toBeNull();
-  });
-
-  it('correctly parses single verse input from various formats', () => {
-    expect(parseVerseOnly('47')).toBe(47);
-    expect(parseVerseOnly('verse 47')).toBe(47);
-    expect(parseVerseOnly('slok 47')).toBe(47);
-    expect(parseVerseOnly('sloka 47')).toBe(47);
-    expect(parseVerseOnly('v 47')).toBe(47);
-    expect(parseVerseOnly('#47')).toBe(47);
-    expect(parseVerseOnly('s 47')).toBe(47);
-
-    // Invalid single verse
-    expect(parseVerseOnly('hello')).toBeNull();
-    expect(parseVerseOnly('2 47')).toBeNull();
-  });
-
-  it('tracks user chapter sessions per chat', () => {
-    const testChatId = 98765;
-    clearUserSession(testChatId);
-    expect(getUserChapter(testChatId)).toBeUndefined();
-
-    setUserChapter(testChatId, 2);
-    expect(getUserChapter(testChatId)).toBe(2);
-
-    setUserChapter(testChatId, 18);
-    expect(getUserChapter(testChatId)).toBe(18);
-
-    clearUserSession(testChatId);
-    expect(getUserChapter(testChatId)).toBeUndefined();
-  });
-});
-
-describe('Telegram API Helpers', () => {
-  it('constructs correct API URL with query params', () => {
-    const url = getTelegramApiUrl('mock-token', 'sendMessage', {
-      chat_id: 12345,
-      text: 'Hello World',
-    });
-    expect(url).toBe('https://api.telegram.org/botmock-token/sendMessage?chat_id=12345&text=Hello+World');
-  });
-
-  it('constructs correct file download URL', () => {
-    const url = getFileDownloadUrl('mock-token', 'documents/file_1.pdf');
-    expect(url).toBe('https://api.telegram.org/file/botmock-token/documents/file_1.pdf');
-  });
-
-  it('constructs correct proxy file download URL without token', () => {
-    const url = getProxyFileDownloadUrl('https://myworker.workers.dev', 'documents/file_1.pdf');
-    expect(url).toBe('https://myworker.workers.dev/file/documents/file_1.pdf');
-    expect(url).not.toContain('/bot');
-
-    const urlWithName = getProxyFileDownloadUrl(
-      'https://myworker.workers.dev',
-      'documents/file_1.pdf',
-      'my_annual_report.pdf'
-    );
-    expect(urlWithName).toBe(
-      'https://myworker.workers.dev/file/documents/file_1.pdf/my_annual_report.pdf'
-    );
-  });
-
-  it('determines worker base URL from request and env', () => {
-    expect(getWorkerBaseUrl(new URL('https://mybot.workers.dev/webhook'))).toBe('https://mybot.workers.dev');
-    expect(getWorkerBaseUrl(new URL('http://localhost:8787/'))).toBe('http://localhost:8787');
-    expect(
-      getWorkerBaseUrl(new URL('https://mybot.workers.dev'), {
-        WORKER_URL: 'https://custom.domain.com',
-      })
-    ).toBe('https://custom.domain.com');
-  });
-});
-
-describe('Secure File Proxy & Document Handling', () => {
-  const secretBotToken = 'SECRET_BOT_TOKEN_12345';
-  const testChatId = 998877;
-
-  it('sends proxy download link without leaking bot token when document is received', async () => {
-    let capturedSendMessageUrl = '';
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockImplementation(async (url: string | URL | Request) => {
-      const urlStr = url.toString();
-      if (urlStr.includes('getFile')) {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            result: {
-              file_id: 'doc_123',
-              file_unique_id: 'unique_123',
-              file_path: 'documents/file_0.pdf',
-            },
-          })
-        );
-      }
-      if (urlStr.includes('sendMessage')) {
-        capturedSendMessageUrl = urlStr;
-        return new Response(JSON.stringify({ ok: true, result: {} }));
-      }
-      return originalFetch(url);
-    });
-
-    try {
-      await onMessage(
-        {
-          message_id: 1,
-          chat: { id: testChatId, type: 'private' },
-          date: 1600000000,
-          document: {
-            file_id: 'doc_123',
-            file_unique_id: 'unique_123',
-            file_name: 'secret_report.pdf',
-          },
-        },
-        secretBotToken,
-        'https://mybot.workers.dev'
-      );
-
-      // Verify the response contains the secure proxy link preserving original file name
-      // and CRITICAL security requirement: BOT TOKEN IS NOT IN THE REPLY URL OR MESSAGE TEXT!
-      const parsedUrl = new URL(capturedSendMessageUrl);
-      const textParam = parsedUrl.searchParams.get('text') || '';
-      expect(textParam).toBe('Here is your file: https://mybot.workers.dev/file/documents/file_0.pdf/secret_report.pdf');
-      expect(textParam).not.toContain(secretBotToken);
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
-
-  it('proxies file download from Telegram preserving the original filename', async () => {
-    let capturedTelegramFetchUrl = '';
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockImplementation(async (url: string | URL | Request) => {
-      const urlStr = url.toString();
-      if (urlStr.includes('api.telegram.org/file/')) {
-        capturedTelegramFetchUrl = urlStr;
-        return new Response('PDF-CONTENT-STREAM', {
-          status: 200,
-          headers: {
-            'Content-Type': 'application/pdf',
-            'Content-Length': '18',
-          },
-        });
-      }
-      return originalFetch(url);
-    });
-
-    try {
-      // Path with original filename after Telegram's file_0.pdf
-      const request = new Request('https://mybot.workers.dev/file/documents/file_0.pdf/sample.pdf');
-      const ctx = createExecutionContext();
-      const testEnv = { ...env, TOKEN: secretBotToken };
-      const response = await worker.fetch(request, testEnv, ctx);
-      await waitOnExecutionContext(ctx);
-
-      expect(response.status).toBe(200);
-      expect(await response.text()).toBe('PDF-CONTENT-STREAM');
-      expect(response.headers.get('Content-Type')).toBe('application/pdf');
-      expect(response.headers.get('Content-Disposition')).toContain('filename="sample.pdf"');
-      expect(response.headers.get('Content-Disposition')).toContain("filename*=UTF-8''sample.pdf");
-
-      // The server fetched Telegram internally using the upstream file_0.pdf path and token
-      expect(capturedTelegramFetchUrl).toBe(
-        `https://api.telegram.org/file/bot${secretBotToken}/documents/file_0.pdf`
-      );
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
-
-  it('supports downloading files via /file?path= query parameter', async () => {
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockImplementation(async (url: string | URL | Request) => {
-      const urlStr = url.toString();
-      if (urlStr.includes('api.telegram.org/file/')) {
-        return new Response('IMAGE-DATA', {
-          status: 200,
-          headers: { 'Content-Type': 'image/png' },
-        });
-      }
-      return originalFetch(url);
-    });
-
-    try {
-      const request = new Request('https://mybot.workers.dev/file?path=photos%2Fphoto_1.png&name=vacation.png');
-      const ctx = createExecutionContext();
-      const testEnv = { ...env, TOKEN: secretBotToken };
-      const response = await worker.fetch(request, testEnv, ctx);
-      await waitOnExecutionContext(ctx);
-
-      expect(response.status).toBe(200);
-      expect(await response.text()).toBe('IMAGE-DATA');
-      expect(response.headers.get('Content-Disposition')).toContain('filename="vacation.png"');
-      expect(response.headers.get('Content-Disposition')).toContain("filename*=UTF-8''vacation.png");
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
-
-  it('rejects path traversal attempts or invalid paths with 400', async () => {
+  it('rejects webhook requests with 403 if secret is invalid or missing', async () => {
     const ctx = createExecutionContext();
-    const testEnv = { ...env, TOKEN: secretBotToken };
-
-    // Path traversal via query param
-    const badQueryRequest = new Request('https://mybot.workers.dev/file?path=..%2Fetc%2Fpasswd');
-    const badQueryResponse = await worker.fetch(badQueryRequest, testEnv, ctx);
-    expect(badQueryResponse.status).toBe(400);
-
-    // Empty path
-    const emptyRequest = new Request('https://mybot.workers.dev/file/');
-    const emptyResponse = await worker.fetch(emptyRequest, testEnv, ctx);
-    expect(emptyResponse.status).toBe(400);
-  });
-
-  it('returns appropriate status when Telegram returns error on file fetch', async () => {
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockImplementation(async (url: string | URL | Request) => {
-      if (url.toString().includes('api.telegram.org/file/')) {
-        return new Response('Not Found', { status: 404 });
-      }
-      return originalFetch(url);
-    });
-
-    try {
-      const request = new Request('https://mybot.workers.dev/file/documents/missing.pdf');
-      const ctx = createExecutionContext();
-      const testEnv = { ...env, TOKEN: secretBotToken };
-      const response = await worker.fetch(request, testEnv, ctx);
-      await waitOnExecutionContext(ctx);
-
-      expect(response.status).toBe(404);
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
-
-  it('preserves unicode and spaced filenames properly in Content-Disposition', async () => {
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockImplementation(async (url: string | URL | Request) => {
-      if (url.toString().includes('api.telegram.org/file/')) {
-        return new Response('GITA-DATA', { status: 200 });
-      }
-      return originalFetch(url);
-    });
-
-    try {
-      const fileName = 'भगवद् गीता Chapter 1.pdf';
-      const encodedName = encodeURIComponent(fileName);
-      const request = new Request(`https://mybot.workers.dev/file/documents/file_0.pdf/${encodedName}`);
-      const ctx = createExecutionContext();
-      const testEnv = { ...env, TOKEN: secretBotToken };
-      const response = await worker.fetch(request, testEnv, ctx);
-      await waitOnExecutionContext(ctx);
-
-      expect(response.status).toBe(200);
-      expect(await response.text()).toBe('GITA-DATA');
-      const disposition = response.headers.get('Content-Disposition') || '';
-      expect(disposition).toContain(`filename*=UTF-8''${encodedName}`);
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
-
-  it('falls back to telegram filename when original file_name is missing', async () => {
-    let capturedSendMessageUrl = '';
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockImplementation(async (url: string | URL | Request) => {
-      const urlStr = url.toString();
-      if (urlStr.includes('getFile')) {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            result: {
-              file_id: 'doc_nofilename',
-              file_unique_id: 'unique_nofilename',
-              file_path: 'documents/file_99.pdf',
-            },
-          })
-        );
-      }
-      if (urlStr.includes('sendMessage')) {
-        capturedSendMessageUrl = urlStr;
-        return new Response(JSON.stringify({ ok: true, result: {} }));
-      }
-      return originalFetch(url);
-    });
-
-    try {
-      await onMessage(
-        {
-          message_id: 2,
-          chat: { id: testChatId, type: 'private' },
-          date: 1600000000,
-          document: {
-            file_id: 'doc_nofilename',
-            file_unique_id: 'unique_nofilename',
-            // Notice: file_name is undefined
-          },
+    const res = await worker.fetch(
+      new Request('http://example.com/', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': 'wrong',
         },
-        secretBotToken,
-        'https://mybot.workers.dev'
-      );
-
-      const parsedUrl = new URL(capturedSendMessageUrl);
-      const textParam = parsedUrl.searchParams.get('text') || '';
-      expect(textParam).toBe('Here is your file: https://mybot.workers.dev/file/documents/file_99.pdf');
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
+        body: JSON.stringify({ update_id: 1 }),
+      }),
+      { ...env, SECRET: 'expected' },
+      ctx
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(403);
   });
-});
 
-describe('Chapter Selection and Slok Retrieval Flow', () => {
-  it('handles selecting chapter via callback and then entering slok as plain text without reply_to_message', async () => {
-    const testChatId = 55555;
-    const testToken = 'mock-token';
-
-    let capturedUrl = '';
-
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockImplementation(async (url: string | URL | Request, init?: RequestInit) => {
-      const urlStr = url.toString();
-      if (urlStr.includes('api.telegram.org')) {
-        capturedUrl = urlStr;
+  it('accepts valid webhook requests with 200', async () => {
+    mockFetch(async (url) => {
+      if (url.includes('api.telegram.org')) {
         return new Response(JSON.stringify({ ok: true, result: {} }));
       }
-      if (urlStr.includes('vedicscriptures.github.io/slok/2/47')) {
-        return new Response(
-          JSON.stringify({
-            chapter: 2,
-            verse: 47,
-            slok: 'कर्मण्येवाधिकारस्ते मा फलेषु कदाचन।',
-            tej: { ht: 'कर्म करने में ही तुम्हारा अधिकार है, फल में कभी नहीं।' },
-            gambir: { et: 'You have a right to perform your prescribed duty, but you are not entitled to the fruits of action.' },
-          })
-        );
-      }
-      return originalFetch(url, init);
+      throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    try {
-      // Step 1: User clicks Chapter 2 button
-      await onCallbackQuery(
-        {
-          id: 'cb_1',
-          from: { id: 111, is_bot: false, first_name: 'Devotee' },
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request('http://example.com/', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': 'my-secret',
+        },
+        body: JSON.stringify({
+          update_id: 1,
           message: {
             message_id: 10,
-            chat: { id: testChatId, type: 'private' },
-            date: 1600000000,
-          },
-          data: 'ch_2',
-        },
-        testToken
-      );
-
-      // Verify that chapter 2 is stored in session
-      expect(getUserChapter(testChatId)).toBe(2);
-
-      // Step 2: User enters slok number "47" as plain text (NO reply_to_message!)
-      await onMessage(
-        {
-          message_id: 11,
-          chat: { id: testChatId, type: 'private' },
-          date: 1600000005,
-          text: '47',
-        },
-        testToken
-      );
-
-      // Verify message sent to telegram contains the fetched slok!
-      expect(capturedUrl).toContain('sendMessage');
-      expect(decodeURIComponent(capturedUrl)).toContain('कर्मण्येवाधिकारस्ते');
-    } finally {
-      globalThis.fetch = originalFetch;
-      clearUserSession(testChatId);
-    }
-  });
-
-  it('handles clicking verse button directly from inline keyboard and edits existing message', async () => {
-    const testChatId = 55556;
-    const testToken = 'mock-token';
-
-    let capturedUrl = '';
-    let capturedBody = '';
-
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockImplementation(async (url: string | URL | Request, init?: RequestInit) => {
-      const urlStr = url.toString();
-      if (urlStr.includes('api.telegram.org')) {
-        capturedUrl = urlStr;
-        if (init?.body) capturedBody = String(init.body);
-        return new Response(JSON.stringify({ ok: true, result: {} }));
-      }
-      if (urlStr.includes('vedicscriptures.github.io/slok/1/1')) {
-        return new Response(
-          JSON.stringify({
-            chapter: 1,
-            verse: 1,
-            slok: 'धृतराष्ट्र उवाच',
-            tej: { ht: 'धृतराष्ट्र ने कहा' },
-            gambir: { et: 'Dhritarashtra said' },
-          })
-        );
-      }
-      return originalFetch(url, init);
-    });
-
-    try {
-      await onCallbackQuery(
-        {
-          id: 'cb_2',
-          from: { id: 112, is_bot: false, first_name: 'Devotee' },
-          message: {
-            message_id: 20,
-            chat: { id: testChatId, type: 'private' },
-            date: 1600000000,
-          },
-          data: 'v_1_1',
-        },
-        testToken
-      );
-
-      expect(capturedUrl).toContain('editMessageText');
-      expect(capturedBody).toContain('धृतराष्ट्र उवाच');
-      expect(capturedBody).toContain('back_to_chapters');
-      expect(capturedBody).toContain('ch_1');
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
-
-  describe('Help Guide and Quick Action Buttons', () => {
-    it('returns a comprehensive help guide containing all implemented features', () => {
-      const help = getHelpMessage();
-      expect(help).toContain('Welcome to the Bhagavad Gita & Utility Bot!');
-      expect(help).toContain('/getSlok');
-      expect(help).toContain('/randomSlok');
-      expect(help).toContain('INTERACTIVE BROWSING');
-      expect(help).toContain('DIRECT SLOK LOOKUP');
-      expect(help).toContain('ACTIVE CHAPTER MEMORY');
-      expect(help).toContain('FILE UTILITY');
-      expect(help).toContain('Previous Slok');
-      expect(help).toContain('chapter 2 verse 47');
-      expect(help).toContain('Hare Krishna!');
-    });
-
-    it('provides interactive buttons for quick navigation in help keyboard', () => {
-      const keyboard = getHelpKeyboard();
-      expect(keyboard.length).toBe(1);
-      expect(keyboard[0]).toEqual([
-        { text: '📖 Browse Chapters', callback_data: 'back_to_chapters' },
-        { text: '🎲 Random Slok', callback_data: 'random_slok' },
-      ]);
-    });
-
-    it('sends help message with markup when /help or /start is received', async () => {
-      const testChatId = 77777;
-      const testToken = 'mock-token';
-      let capturedBody = '';
-
-      const originalFetch = globalThis.fetch;
-      globalThis.fetch = vi.fn().mockImplementation(async (url: string | URL | Request, init?: RequestInit) => {
-        if (url.toString().includes('api.telegram.org')) {
-          if (init?.body) capturedBody = String(init.body);
-          return new Response(JSON.stringify({ ok: true, result: {} }));
-        }
-        return originalFetch(url, init);
-      });
-
-      try {
-        await onMessage(
-          {
-            message_id: 99,
-            chat: { id: testChatId, type: 'private' },
+            chat: { id: 12345, type: 'private' },
             date: 1600000000,
             text: '/help',
           },
-          testToken
-        );
+        }),
+      }),
+      { ...env, SECRET: 'my-secret', TOKEN: 'mock-token' },
+      ctx
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('Ok');
+  });
 
-        expect(capturedBody).toContain('INTERACTIVE BROWSING');
-        expect(capturedBody).toContain('back_to_chapters');
-        expect(capturedBody).toContain('random_slok');
-      } finally {
-        globalThis.fetch = originalFetch;
-      }
+  it('returns 400 on invalid JSON payload', async () => {
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request('http://example.com/', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': 'test-secret',
+        },
+        body: 'invalid-json',
+      }),
+      { ...env, SECRET: 'test-secret' },
+      ctx
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(400);
+  });
+
+  it('protects /registerWebhook and /unRegisterWebhook with POST and admin auth', async () => {
+    const calls: string[] = [];
+    mockFetch(async (url) => {
+      calls.push(url);
+      return new Response(JSON.stringify({ ok: true, result: true }));
     });
 
-    it('handles random_slok and help callback queries', async () => {
-      const testChatId = 88888;
-      const testToken = 'mock-token';
-      let capturedBody = '';
+    const testEnv = { ...env, TOKEN: 'tok', SECRET: 'wh-sec', ADMIN_SECRET: 'adm-sec' };
 
-      const originalFetch = globalThis.fetch;
-      globalThis.fetch = vi.fn().mockImplementation(async (url: string | URL | Request, init?: RequestInit) => {
-        const urlStr = url.toString();
-        if (urlStr.includes('api.telegram.org')) {
-          if (init?.body) capturedBody = String(init.body);
-          return new Response(JSON.stringify({ ok: true, result: {} }));
-        }
-        if (urlStr.includes('vedicscriptures.github.io/slok/')) {
-          return new Response(
-            JSON.stringify({
-              chapter: 1,
-              verse: 1,
-              slok: 'धृतराष्ट्र उवाच',
-              tej: { ht: 'धृतराष्ट्र ने कहा' },
-              gambir: { et: 'Dhritarashtra said' },
-            })
-          );
-        }
-        return originalFetch(url, init);
+    const getRes = await worker.fetch(
+      new Request('https://bot.example.com/registerWebhook'),
+      testEnv,
+      createExecutionContext()
+    );
+    expect(getRes.status).toBe(405);
+
+    const noAuthRes = await worker.fetch(
+      new Request('https://bot.example.com/unRegisterWebhook', { method: 'POST' }),
+      testEnv,
+      createExecutionContext()
+    );
+    expect(noAuthRes.status).toBe(403);
+
+    const wrongRoleRes = await worker.fetch(
+      new Request('https://bot.example.com/registerWebhook', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer wh-sec' },
+      }),
+      testEnv,
+      createExecutionContext()
+    );
+    expect(wrongRoleRes.status).toBe(403);
+
+    const missingSecretRes = await worker.fetch(
+      new Request('https://bot.example.com/registerWebhook', { method: 'POST' }),
+      { ...env, TOKEN: 'tok' },
+      createExecutionContext()
+    );
+    expect(missingSecretRes.status).toBe(500);
+
+    const regRes = await worker.fetch(
+      new Request('https://bot.example.com/registerWebhook', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer adm-sec' },
+      }),
+      testEnv,
+      createExecutionContext()
+    );
+    expect(regRes.status).toBe(200);
+    expect(regRes.headers.get('Content-Type')).toBe('application/json');
+    expect((await regRes.json()) as { ok: boolean }).toMatchObject({ ok: true });
+    expect(calls.some((u) => u.endsWith('/setWebhook'))).toBe(true);
+    expect(calls.some((u) => u.endsWith('/setMyCommands'))).toBe(true);
+
+    calls.length = 0;
+    const unregRes = await worker.fetch(
+      new Request('https://bot.example.com/unRegisterWebhook', {
+        method: 'POST',
+        headers: { 'X-Admin-Secret': 'adm-sec' },
+      }),
+      testEnv,
+      createExecutionContext()
+    );
+    expect(unregRes.status).toBe(200);
+    expect(calls).toEqual(['https://api.telegram.org/bottok/deleteWebhook']);
+  });
+});
+
+describe('Slok utilities and parsers', () => {
+  it('sums chapter counts to 701 verses and samples uniformly', () => {
+    expect(TOTAL_VERSES).toBe(701);
+
+    const randomSpy = vi.spyOn(Math, 'random');
+    randomSpy.mockReturnValueOnce(0);
+    expect(getRandomChapterAndVerse()).toEqual({ chapter: 1, verse: 1 });
+
+    randomSpy.mockReturnValueOnce(47 / TOTAL_VERSES);
+    expect(getRandomChapterAndVerse()).toEqual({ chapter: 2, verse: 1 });
+
+    randomSpy.mockReturnValueOnce(700 / TOTAL_VERSES);
+    expect(getRandomChapterAndVerse()).toEqual({ chapter: 18, verse: 78 });
+  });
+
+  it('validates chapter and verse bounds including non-integers', () => {
+    expect(isValidChapterAndVerse(1, 1)).toBe(true);
+    expect(isValidChapterAndVerse(18, 78)).toBe(true);
+    expect(isValidChapterAndVerse(0, 1)).toBe(false);
+    expect(isValidChapterAndVerse(19, 1)).toBe(false);
+    expect(isValidChapterAndVerse(1, 48)).toBe(false);
+    expect(isValidChapterAndVerse(2.5, 1)).toBe(false);
+    expect(isValidChapterAndVerse(2, NaN)).toBe(false);
+  });
+
+  it('computes adjacent verses across chapter boundaries', () => {
+    expect(getAdjacentVerse(1, 1, 'prev')).toBeNull();
+    expect(getAdjacentVerse(18, 78, 'next')).toBeNull();
+    expect(getAdjacentVerse(1, 47, 'next')).toEqual({ chapter: 2, verse: 1 });
+    expect(getAdjacentVerse(2, 1, 'prev')).toEqual({ chapter: 1, verse: 47 });
+    expect(getAdjacentVerse(2, 47, 'prev')).toEqual({ chapter: 2, verse: 46 });
+  });
+
+  it('formats slok in escaped HTML with optional transliteration', () => {
+    const html = prepareSlokToSend(
+      { ...SAMPLE_SLOK, gambir: { et: 'Duty < action & "reward"' } },
+      { includeTransliteration: true }
+    );
+    expect(html).toContain('<b>Chapter 2 · Verse 47</b>');
+    expect(html).toContain('Sankhya Yoga');
+    expect(html).toContain('<blockquote>कर्मण्येवाधिकारस्ते');
+    expect(html).toContain('<i>karmaṇy evādhikāras te');
+    expect(html).toContain('Duty &lt; action &amp; &quot;reward&quot;');
+
+    const withoutTranslit = prepareSlokToSend(SAMPLE_SLOK, { includeTransliteration: false });
+    expect(withoutTranslit).not.toContain('karmaṇy evādhikāras te');
+  });
+
+  it('parses commands strictly and strips bot mention suffix', () => {
+    expect(parseCommand('/help')).toEqual({ command: 'help', args: '' });
+    expect(parseCommand('/help@GitaJiBot')).toEqual({ command: 'help', args: '' });
+    expect(parseCommand('/getSlok@GitaJiBot 2 47')).toEqual({ command: 'getslok', args: '2 47' });
+    expect(parseCommand('/getslokfoo')).toEqual({ command: 'getslokfoo', args: '' });
+    expect(parseCommand('2:47')).toBeNull();
+  });
+
+  it('parses chapter/verse, chapter-only, and verse-only expressions', () => {
+    expect(parseChapterAndVerse('2 47')).toEqual({ chapter: 2, verse: 47 });
+    expect(parseChapterAndVerse('2:47')).toEqual({ chapter: 2, verse: 47 });
+    expect(parseChapterAndVerse('bg 2.47')).toEqual({ chapter: 2, verse: 47 });
+    expect(parseChapterAndVerse('gita 2:47')).toEqual({ chapter: 2, verse: 47 });
+    expect(parseChapterAndVerse('chapter 2 verse 47')).toEqual({ chapter: 2, verse: 47 });
+    expect(parseChapterAndVerse('ch. 2, slok 47')).toEqual({ chapter: 2, verse: 47 });
+    expect(parseChapterAndVerse('47')).toBeNull();
+
+    expect(parseChapterOnly('chapter 2')).toBe(2);
+    expect(parseChapterOnly('ch. 18')).toBe(18);
+    expect(parseChapterOnly('2 47')).toBeNull();
+
+    expect(parseVerseOnly('47')).toBe(47);
+    expect(parseVerseOnly('#47')).toBe(47);
+    expect(parseVerseOnly('verse 47')).toBe(47);
+    expect(parseVerseOnly('hello')).toBeNull();
+  });
+});
+
+describe('Keyboards and sessions', () => {
+  it('builds chapter keyboard with 18 named chapters', () => {
+    const kb = getChapterKeyboard();
+    expect(kb.length).toBe(9);
+    expect(kb.flat().length).toBe(18);
+    expect(kb[0][0]).toEqual({ text: '1. Arjuna Vishada', callback_data: 'ch_1' });
+    expect(kb[8][1]).toEqual({ text: '18. Moksha Sanyasa', callback_data: 'ch_18' });
+  });
+
+  it('paginates long chapters and omits pager on short chapters', () => {
+    const ch12 = getVerseKeyboard(12);
+    expect(ch12.flat().some((b) => b.callback_data?.startsWith('chp_'))).toBe(false);
+    expect(ch12.flat().filter((b) => b.callback_data?.startsWith('v_')).length).toBe(20);
+
+    const ch18Page0 = getVerseKeyboard(18, 0);
+    expect(ch18Page0.flat().filter((b) => b.callback_data?.startsWith('v_')).length).toBe(24);
+    expect(ch18Page0.flat().some((b) => b.callback_data === 'chp_18_1')).toBe(true);
+
+    const ch18Page3 = getVerseKeyboard(18, 3);
+    expect(ch18Page3.flat().filter((b) => b.callback_data?.startsWith('v_')).length).toBe(6);
+    expect(ch18Page3.flat().some((b) => b.callback_data === 'chp_18_2')).toBe(true);
+  });
+
+  it('includes cross-chapter nav, transliteration toggle, and optional random button', () => {
+    const boundary = getSlokKeyboard(1, 47, { showTransliteration: false, isRandom: true });
+    const flat = boundary.flat();
+    expect(flat.some((b) => b.callback_data === 'v_2_1' && b.text.includes('2:1'))).toBe(true);
+    expect(flat.some((b) => b.callback_data === 't_1_47_1')).toBe(true);
+    expect(flat.some((b) => b.callback_data === 'random_slok')).toBe(true);
+
+    const first = getSlokKeyboard(1, 1);
+    expect(first.flat().some((b) => b.text.startsWith('‹'))).toBe(false);
+    expect(first.flat().some((b) => b.callback_data === 'random_slok')).toBe(false);
+  });
+
+  it('expires sessions after TTL and stores transliteration preference', () => {
+    vi.useFakeTimers();
+    const chatId = 424242;
+    clearUserSession(chatId);
+
+    setUserChapter(chatId, 2);
+    setUserTransliteration(chatId, true);
+    expect(getUserChapter(chatId)).toBe(2);
+    expect(getUserTransliteration(chatId)).toBe(true);
+
+    vi.advanceTimersByTime(SESSION_TTL_MS + 1);
+    expect(getUserChapter(chatId)).toBeUndefined();
+    expect(getUserTransliteration(chatId)).toBe(false);
+  });
+});
+
+describe('Telegram client helpers', () => {
+  it('builds URLs and encodes file download path segments', () => {
+    expect(
+      getTelegramApiUrl('tok', 'sendMessage', { chat_id: 1, text: 'hi' })
+    ).toBe('https://api.telegram.org/bottok/sendMessage?chat_id=1&text=hi');
+    expect(getFileDownloadUrl('tok', 'documents/file 1.pdf')).toBe(
+      'https://api.telegram.org/file/bottok/documents/file%201.pdf'
+    );
+    expect(
+      getProxyFileDownloadUrl('https://w.example.com', 'documents/file_1.pdf', 'a.pdf', {
+        exp: 123,
+        sig: 'abc',
+      })
+    ).toBe('https://w.example.com/file/documents/file_1.pdf/a.pdf?exp=123&sig=abc');
+    expect(getWorkerBaseUrl(new URL('http://localhost:8787/'))).toBe('http://localhost:8787');
+    expect(
+      getWorkerBaseUrl(new URL('https://bot.workers.dev'), { WORKER_URL: 'https://custom.dev/' })
+    ).toBe('https://custom.dev');
+  });
+
+  it('escapes HTML and splits messages over 4096 chars', () => {
+    expect(escapeHtml(`<a href="x">&</a>`)).toBe('&lt;a href=&quot;x&quot;&gt;&amp;&lt;/a&gt;');
+    const longText = `${'a'.repeat(3000)}\n\n${'b'.repeat(2000)}`;
+    const chunks = splitMessage(longText, 4096);
+    expect(chunks.length).toBe(2);
+    expect(chunks.every((c) => c.length <= 4096)).toBe(true);
+  });
+
+  it('uses POST JSON for sendPlainText and dedicated /deleteWebhook endpoint', async () => {
+    const requests: Array<{ url: string; method: string; body: string }> = [];
+    mockFetch(async (url, init) => {
+      requests.push({ url, method: init?.method || 'GET', body: String(init?.body || '') });
+      return new Response(JSON.stringify({ ok: true, result: {} }));
+    });
+
+    await sendPlainText('tok', 1, 'hello', 'HTML');
+    await deleteWebhook('tok');
+
+    expect(requests[0].method).toBe('POST');
+    expect(requests[0].url).toBe('https://api.telegram.org/bottok/sendMessage');
+    expect(JSON.parse(requests[0].body)).toEqual({ chat_id: 1, text: 'hello', parse_mode: 'HTML' });
+    expect(requests[1].url).toBe('https://api.telegram.org/bottok/deleteWebhook');
+  });
+
+  it('treats Telegram "message is not modified" 400 as ok', async () => {
+    mockFetch(async () =>
+      new Response(
+        JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: message is not modified' })
+      )
+    );
+    const res = await editMessageText('tok', 1, 2, 'same');
+    expect(res.ok).toBe(true);
+  });
+});
+
+describe('Secure signed file proxy and media extraction', () => {
+  const token = 'SECRET_BOT_TOKEN_12345';
+  const signingSecret = 'proxy-signing-secret';
+
+  it('validates Telegram file paths, RFC 5987 encoding, and timingSafeEqual', () => {
+    expect(isValidTelegramFilePath('documents/file_0.pdf')).toBe(true);
+    expect(isValidTelegramFilePath('../etc/passwd')).toBe(false);
+    expect(isValidTelegramFilePath('documents/file_0.pdf?x=1')).toBe(false);
+    expect(isValidTelegramFilePath('a/b/c')).toBe(false);
+    expect(encodeRfc5987("it's (1)*")).toBe('it%27s%20%281%29%2A');
+    expect(timingSafeEqual('abc', 'abc')).toBe(true);
+    expect(timingSafeEqual('abc', 'abd')).toBe(false);
+    expect(timingSafeEqual('abc', 'abcd')).toBe(false);
+  });
+
+  it('signs and verifies file paths with expiry', async () => {
+    const { exp, sig } = await signFilePath('documents/file_0.pdf', signingSecret, 60, 1000);
+    expect(await verifyFileSignature('documents/file_0.pdf', String(exp), sig, signingSecret, 1050)).toBe(true);
+    expect(await verifyFileSignature('documents/file_0.pdf', String(exp), sig, signingSecret, 1061)).toBe(false);
+    expect(await verifyFileSignature('documents/file_1.pdf', String(exp), sig, signingSecret, 1050)).toBe(false);
+  });
+
+  it('rejects malformed encoding, double-encoded traversal, and invalid signatures', async () => {
+    const badUri = await handleFileDownload(new URL('https://bot.dev/file/%E0%A4%A'), token);
+    expect(badUri.status).toBe(400);
+
+    const doubleEncoded = await handleFileDownload(
+      new URL('https://bot.dev/file?path=%252e%252e%2Fetc%2Fpasswd'),
+      token
+    );
+    expect(doubleEncoded.status).toBe(400);
+
+    const unsigned = await handleFileDownload(
+      new URL('https://bot.dev/file/documents/file_0.pdf/a.pdf'),
+      token,
+      signingSecret
+    );
+    expect(unsigned.status).toBe(403);
+
+    const methodRes = await worker.fetch(
+      new Request('https://bot.dev/file/documents/file_0.pdf', { method: 'POST' }),
+      { ...env, TOKEN: token, SECRET: signingSecret },
+      createExecutionContext()
+    );
+    expect(methodRes.status).toBe(405);
+  });
+
+  it('streams valid signed file with nosniff and unicode Content-Disposition', async () => {
+    let fetchedUrl = '';
+    mockFetch(async (url) => {
+      fetchedUrl = url;
+      return new Response('PDF-BYTES', {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream' },
       });
-
-      try {
-        // Test random_slok callback
-        await onCallbackQuery(
-          {
-            id: 'cb_rand',
-            from: { id: 113, is_bot: false, first_name: 'Devotee' },
-            message: {
-              message_id: 101,
-              chat: { id: testChatId, type: 'private' },
-              date: 1600000000,
-            },
-            data: 'random_slok',
-          },
-          testToken
-        );
-        expect(capturedBody).toContain('धृतराष्ट्र उवाच');
-
-        // Test help callback
-        capturedBody = '';
-        await onCallbackQuery(
-          {
-            id: 'cb_help',
-            from: { id: 114, is_bot: false, first_name: 'Devotee' },
-            message: {
-              message_id: 102,
-              chat: { id: testChatId, type: 'private' },
-              date: 1600000000,
-            },
-            data: 'help',
-          },
-          testToken
-        );
-        expect(capturedBody).toContain('INTERACTIVE BROWSING');
-      } finally {
-        globalThis.fetch = originalFetch;
-      }
     });
+
+    const { exp, sig } = await signFilePath('documents/file_0.pdf', signingSecret);
+    const name = 'भगवद् गीता Chapter 1.pdf';
+    const encoded = encodeRfc5987(name);
+    const url = new URL(`https://bot.dev/file/documents/file_0.pdf/${encoded}?exp=${exp}&sig=${sig}`);
+    const res = await handleFileDownload(url, token, signingSecret);
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('PDF-BYTES');
+    expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(res.headers.get('Content-Disposition')).toContain(`filename*=UTF-8''${encoded}`);
+    expect(fetchedUrl).toBe(`https://api.telegram.org/file/bot${token}/documents/file_0.pdf`);
+  });
+
+  it('handles upstream error and fetch exception cleanly', async () => {
+    const spy = mockFetch(async () => new Response('missing', { status: 404 }));
+    const res404 = await handleFileDownload(new URL('https://bot.dev/file/documents/missing.pdf'), token);
+    expect(res404.status).toBe(404);
+
+    spy.mockRejectedValueOnce(new Error('network down'));
+    const res500 = await handleFileDownload(new URL('https://bot.dev/file/documents/err.pdf'), token);
+    expect(res500.status).toBe(500);
+
+    const noTok = await handleFileDownload(new URL('https://bot.dev/file/documents/a.pdf'), '');
+    expect(noTok.status).toBe(500);
+  });
+
+  it('extracts media across photo, audio, video, voice, and sticker', () => {
+    const base = { message_id: 1, chat: { id: 1, type: 'private' as const }, date: 1 };
+    expect(
+      extractMedia({
+        ...base,
+        photo: [
+          { file_id: 'small', file_unique_id: 's', width: 100, height: 100 },
+          { file_id: 'large', file_unique_id: 'l', width: 800, height: 800, file_size: 1024 },
+        ],
+      })
+    ).toEqual({ fileId: 'large', fileSize: 1024, kind: 'photo' });
+    expect(extractMedia({ ...base, audio: { file_id: 'a', file_unique_id: 'au', duration: 10, title: 'chant' } })?.fileName).toBe('chant');
+    expect(extractMedia({ ...base, voice: { file_id: 'v', file_unique_id: 'vu', duration: 5 } })?.kind).toBe('voice');
+    expect(extractMedia({ ...base, sticker: { file_id: 'st', file_unique_id: 'su', width: 512, height: 512 } })?.kind).toBe('sticker');
+  });
+
+  it('sends signed download link on document and rejects files over 20 MB', async () => {
+    const sentBodies: string[] = [];
+    mockFetch(async (url, init) => {
+      if (url.includes('getFile')) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { file_id: 'd1', file_unique_id: 'u1', file_path: 'documents/file_0.pdf' } })
+        );
+      }
+      sentBodies.push(String(init?.body || ''));
+      return new Response(JSON.stringify({ ok: true, result: {} }));
+    });
+
+    await onMessage(
+      {
+        message_id: 1,
+        chat: { id: 10, type: 'private' },
+        date: 1,
+        document: { file_id: 'd1', file_unique_id: 'u1', file_name: 'notes.pdf', file_size: 100 },
+      },
+      token,
+      'https://bot.example.com',
+      signingSecret
+    );
+    const parsed = JSON.parse(sentBodies[0]) as { text: string };
+    expect(parsed.text).toContain('https://bot.example.com/file/documents/file_0.pdf/notes.pdf?exp=');
+    expect(parsed.text).toContain('&sig=');
+    expect(parsed.text).not.toContain(token);
+
+    sentBodies.length = 0;
+    await onMessage(
+      {
+        message_id: 2,
+        chat: { id: 10, type: 'private' },
+        date: 1,
+        document: { file_id: 'big', file_unique_id: 'u2', file_size: MAX_TELEGRAM_FILE_SIZE + 1 },
+      },
+      token,
+      'https://bot.example.com',
+      signingSecret
+    );
+    expect(JSON.parse(sentBodies[0]).text).toContain('20 MB');
+
+    sentBodies.length = 0;
+    await onMessage(
+      {
+        message_id: 3,
+        chat: { id: 10, type: 'private' },
+        date: 1,
+        document: { file_id: 'd1', file_unique_id: 'u1', file_size: 100 },
+      },
+      token,
+      ''
+    );
+    expect(JSON.parse(sentBodies[0]).text).toContain('not configured');
+  });
+});
+
+describe('Message, callback, and inline handlers', () => {
+  it('supports chapter callback -> plain verse reply with inline nav keyboard', async () => {
+    const chatId = 55555;
+    clearUserSession(chatId);
+    const sent: Array<{ url: string; body: string }> = [];
+
+    mockFetch(async (url, init) => {
+      if (url.includes('vedicscriptures.github.io/slok/2/47')) {
+        return new Response(JSON.stringify(SAMPLE_SLOK));
+      }
+      sent.push({ url, body: String(init?.body || '') });
+      return new Response(JSON.stringify({ ok: true, result: {} }));
+    });
+
+    await onCallbackQuery(
+      {
+        id: 'cb1',
+        from: { id: 1, is_bot: false, first_name: 'Reader' },
+        message: { message_id: 10, chat: { id: chatId, type: 'private' }, date: 1 },
+        data: 'ch_2',
+      },
+      'tok'
+    );
+    expect(getUserChapter(chatId)).toBe(2);
+
+    sent.length = 0;
+    await onMessage(
+      { message_id: 11, chat: { id: chatId, type: 'private' }, date: 2, text: '47' },
+      'tok'
+    );
+
+    const sendCall = sent.find((s) => s.url.endsWith('/sendMessage'));
+    expect(sendCall).toBeDefined();
+    const body = JSON.parse(sendCall!.body);
+    expect(body.parse_mode).toBe('HTML');
+    expect(body.text).toContain('कर्मण्येवाधिकारस्ते');
+    expect(body.reply_markup.inline_keyboard.flat().some((b: { callback_data: string }) => b.callback_data === 'v_2_48')).toBe(true);
+    clearUserSession(chatId);
+  });
+
+  it('rejects invalid ch_ callbacks and toggles transliteration via t_ callback', async () => {
+    const chatId = 55556;
+    clearUserSession(chatId);
+    const sent: Array<{ url: string; body: string }> = [];
+
+    mockFetch(async (url, init) => {
+      if (url.includes('vedicscriptures.github.io/slok/2/47')) {
+        return new Response(JSON.stringify(SAMPLE_SLOK));
+      }
+      sent.push({ url, body: String(init?.body || '') });
+      return new Response(JSON.stringify({ ok: true, result: {} }));
+    });
+
+    await onCallbackQuery(
+      {
+        id: 'bad1',
+        from: { id: 1, is_bot: false, first_name: 'Reader' },
+        message: { message_id: 1, chat: { id: chatId, type: 'private' }, date: 1 },
+        data: 'ch_99',
+      },
+      'tok'
+    );
+    expect(getUserChapter(chatId)).toBeUndefined();
+
+    await onCallbackQuery(
+      {
+        id: 't1',
+        from: { id: 1, is_bot: false, first_name: 'Reader' },
+        message: { message_id: 1, chat: { id: chatId, type: 'private' }, date: 1 },
+        data: 't_2_47_1',
+      },
+      'tok'
+    );
+    expect(getUserChapter(chatId)).toBe(2);
+    expect(getUserTransliteration(chatId)).toBe(true);
+
+    const editCall = sent.find((s) => s.url.endsWith('/editMessageText'));
+    expect(editCall?.body).toContain('karmaṇy evādhikāras te');
+    clearUserSession(chatId);
+  });
+
+  it('handles group @bot commands, unknown /getslokfoo, reply chapter lookup, and help', async () => {
+    const sent: string[] = [];
+    mockFetch(async (url, init) => {
+      if (url.includes('vedicscriptures.github.io/slok/2/47')) {
+        return new Response(JSON.stringify(SAMPLE_SLOK));
+      }
+      if (url.endsWith('/sendMessage')) sent.push(String(init?.body || ''));
+      return new Response(JSON.stringify({ ok: true, result: {} }));
+    });
+
+    await onMessage(
+      { message_id: 1, chat: { id: 70, type: 'group' }, date: 1, text: '/help@GitaBot' },
+      'tok'
+    );
+    expect(JSON.parse(sent[0]).text).toBe(getHelpMessage());
+    expect(getHelpKeyboard().flat().length).toBe(2);
+
+    sent.length = 0;
+    await onMessage(
+      { message_id: 2, chat: { id: 70, type: 'group' }, date: 1, text: '/getslokfoo' },
+      'tok'
+    );
+    expect(JSON.parse(sent[0]).text).toContain('Unknown command');
+
+    sent.length = 0;
+    await onMessage(
+      {
+        message_id: 3,
+        chat: { id: 71, type: 'private' },
+        date: 1,
+        text: '47',
+        reply_to_message: {
+          message_id: 2,
+          chat: { id: 71, type: 'private' },
+          date: 1,
+          text: 'Chapter 2 · Verse 1',
+        },
+      },
+      'tok'
+    );
+    expect(JSON.parse(sent[0]).text).toContain('कर्मण्येवाधिकारस्ते');
+  });
+
+  it('handles inline queries for valid sloks and invalid input', async () => {
+    const sent: string[] = [];
+    mockFetch(async (url, init) => {
+      if (url.includes('vedicscriptures.github.io/slok/2/47')) {
+        return new Response(JSON.stringify(SAMPLE_SLOK));
+      }
+      if (url.endsWith('/answerInlineQuery')) sent.push(String(init?.body || ''));
+      return new Response(JSON.stringify({ ok: true, result: true }));
+    });
+
+    await onInlineQuery(
+      { id: 'iq1', from: { id: 1, is_bot: false, first_name: 'Reader' }, query: '2:47', offset: '' },
+      'tok'
+    );
+    const valid = JSON.parse(sent[0]);
+    expect(valid.results.length).toBe(1);
+    expect(valid.results[0].title).toBe('Bhagavad Gita 2:47');
+
+    sent.length = 0;
+    await onInlineQuery(
+      { id: 'iq2', from: { id: 1, is_bot: false, first_name: 'Reader' }, query: 'nope', offset: '' },
+      'tok'
+    );
+    expect(JSON.parse(sent[0]).results).toEqual([]);
   });
 });
