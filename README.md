@@ -1,134 +1,104 @@
-# Telegram Bot Worker (TypeScript)
+# Serverless Telegram Bot
 
-This repository contains a Telegram bot built to run on Cloudflare Workers in TypeScript. The bot serves as a lightweight, serverless application that can be easily deployed and scaled globally without managing servers.
+A TypeScript Telegram bot running on Cloudflare Workers. It serves Bhagavad Gita sloks with Hindi and English translations and proxies Telegram media downloads without exposing the bot token.
 
 ## Features
 
-- **Bhagavad Gita Sloks**:
-  - `/getSlok` — Interactive chapter selection with inline buttons for all 18 chapters.
-  - `/getSlok <chapter>` — Interactive verse selector for a specific chapter (e.g. `/getSlok 2`).
-  - `/getSlok <chapter> <verse>` — Instant lookup of any verse (e.g. `/getSlok 2 47`).
-  - **Inline Slok Navigation**: Read sequentially with ◀ Previous Slok / Next Slok ▶ buttons, and easily jump back to chapter verses or all chapters.
-  - **Smart Session Memory**: Remembers your active chapter for 30 minutes. Once selected, type just the verse number (e.g. `47`, `verse 47`, `#47`), or reply to any slok message with a verse number.
-  - **Natural Text Shortcuts**: Type `2 47`, `2:47`, `2.47`, `2-47`, `chapter 2 verse 47`, or `ch 2 v 47` directly without commands.
-  - `/randomSlok` — Get an inspiring random slok with Sanskrit, Hindi, and English translations.
-  - `/help` / `/start` — Comprehensive, interactive help menu with quick action buttons.
-- **Secure Telegram Document Proxy**: Send any document or file attachment to receive a secure download link. Files are streamed safely through the Cloudflare Worker proxy (`/file/<file_path>`) so your secret bot token is never exposed to users in download URLs.
-- **Serverless & Fast**: Built for Cloudflare Workers with fast cold starts and zero server maintenance.
-- **Fully Typed in TypeScript**: Strong type safety with Telegram Bot API and Vedic Scriptures API models.
-- **Modern Cloudflare Workers Modules**: Uses the modern ES module syntax (`export default { fetch }`) with support for environment secrets (`wrangler secret put`).
-- **Tested**: Comprehensive test suite with Vitest and `@cloudflare/vitest-pool-workers`.
+- **Bhagavad Gita browsing**
+  - `/getslok` lists all 18 chapters with Sanskrit names.
+  - `/getslok <chapter>` opens a paginated verse picker (24 verses per page for longer chapters).
+  - `/getslok <chapter> <verse>` returns a specific slok with inline navigation (cross-chapter previous/next, transliteration toggle, chapter and all-chapters buttons).
+  - `/randomslok` samples uniformly across all 701 verses.
+  - Natural shortcuts work without commands: `2:47`, `2 47`, `2.47`, `2-47`, `bg 2:47`, `ch 2 v 47`, or `chapter 2`.
+  - Group command syntax (`/getslok@BotName`, `/help@BotName`) is supported.
+  - Active chapter and transliteration preference stay in isolate memory for 30 minutes. Sending `47`, `verse 47`, or `#47` (or replying to a slok with a verse number) jumps within that chapter. Note: in-memory state resets on cold starts or when requests land on a different isolate.
+- **Inline mode**: type `@<bot_username> 2:47` (or `random`) in any chat to share a slok.
+- **Signed file proxy**: send a document, photo, audio, video, voice note, or sticker (up to Telegram's 20 MB Bot API limit). Download links point to `/file/<category>/<file_id>/<original_name>` (or `/file?path=...&name=...`), signed with HMAC-SHA256 and a 24-hour expiry so the bot token is never exposed.
+- **Webhook security**: webhook requests fail closed when `SECRET` is missing and verify `X-Telegram-Bot-Api-Secret-Token` in constant time. `/registerWebhook` and `/unRegisterWebhook` require `POST` with admin authentication.
 
 ## Prerequisites
 
-- [Node.js](https://nodejs.org/) (v18+)
-- A [Cloudflare account](https://www.cloudflare.com/) with Workers enabled
+- Node.js 22+ (or 18+ with Wrangler)
+- A Cloudflare account with Workers enabled
 - A Telegram bot token from [@BotFather](https://core.telegram.org/bots#botfather)
 
-## Installation
+## Setup
 
-1. Clone the repository:
+```bash
+git clone https://github.com/janigaurav/Serverless-Telegram-Bot.git
+cd Serverless-Telegram-Bot
+npm ci
+```
 
-   ```bash
-   git clone https://github.com/janigaurav/Serverless-Telegram-Bot.git
-   cd Serverless-Telegram-Bot
-   ```
+### Environment variables
 
-2. Install dependencies:
-
-   ```bash
-   npm install
-   ```
-
-## Configuration
-
-You can configure your bot token and webhook secret using an `.env` file (loaded natively by Wrangler), Cloudflare Worker secrets, or directly in code:
-
-### Option A: Using `.env` (Recommended for Local Dev & Deploy)
-
-Copy the `.env.example` file to `.env`:
+For local development, copy `.env.example` to `.env`:
 
 ```bash
 cp .env.example .env
 ```
 
-And set your variables:
-
-```env
-TOKEN=your_telegram_bot_token_from_botfather
-SECRET=your_secret_token_here
-```
-
-Wrangler automatically loads `.env` during `wrangler dev` and `wrangler deploy`.
-
-### Option B: Using Wrangler Secrets (Production)
+For production, store secrets with Wrangler:
 
 ```bash
 npx wrangler secret put TOKEN
-# Enter your Telegram Bot token when prompted
-
 npx wrangler secret put SECRET
-# Enter a secret string (A-Z, a-z, 0-9, _, -) used to verify Telegram webhook requests
+# Optional: use a separate secret for /registerWebhook and /unRegisterWebhook (defaults to SECRET)
+npx wrangler secret put ADMIN_SECRET
 ```
 
-### Option C: In Code
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `TOKEN` | Yes | Telegram bot token from @BotFather |
+| `SECRET` | Yes | Verifies `X-Telegram-Bot-Api-Secret-Token` on `POST /` and signs `/file` links |
+| `ADMIN_SECRET` | No | Authenticates `POST /registerWebhook` and `POST /unRegisterWebhook` (falls back to `SECRET`) |
+| `WORKER_URL` | No | Overrides the public base URL used in download links and webhook registration |
 
-Edit `src/index.ts`:
+## Scripts
 
-```typescript
-export const TOKEN = 'YOUR_BOT_TOKEN_HERE';
-export const SECRET = 'YOUR_SECRET_TOKEN_HERE';
+```bash
+npm run typecheck
+npm test
+npm run dev
+npm run deploy
 ```
 
-## Available Scripts
+## Webhook registration
 
-- **Typecheck**:
-  ```bash
-  npm run typecheck
-  ```
-- **Run Tests**:
-  ```bash
-  npm test
-  ```
-- **Local Development**:
-  ```bash
-  npm run dev
-  ```
-- **Deploy to Cloudflare Workers**:
-  ```bash
-  npm run deploy
-  ```
+Both endpoints require `POST` and either `Authorization: Bearer <ADMIN_SECRET_OR_SECRET>` or `X-Admin-Secret: <ADMIN_SECRET_OR_SECRET>`.
 
-## Webhook Registration
+Register the webhook and bot command menu:
 
-Once deployed to Cloudflare Workers:
+```bash
+curl -X POST "https://<your-worker>.workers.dev/registerWebhook" \
+  -H "Authorization: Bearer $ADMIN_SECRET"
+```
 
-1. **Register the Webhook**:
-   Visit the `/registerWebhook` endpoint on your deployed worker:
-   ```text
-   https://<your-worker>.<your-subdomain>.workers.dev/registerWebhook
-   ```
-2. **Unregister the Webhook**:
-   To deactivate the webhook:
-   ```text
-   https://<your-worker>.<your-subdomain>.workers.dev/unRegisterWebhook
-   ```
+Remove the webhook:
 
-## Project Structure
+```bash
+curl -X POST "https://<your-worker>.workers.dev/unRegisterWebhook" \
+  -H "Authorization: Bearer $ADMIN_SECRET"
+```
+
+`GET /` returns `{ "ok": true, "status": "running" }` for health checks.
+
+## Project structure
 
 ```text
-├── src/
-│   ├── index.ts        # Main Worker fetch handler & routing
-│   ├── telegram.ts     # Telegram Bot API client & helpers
-│   ├── slok.ts         # Bhagavad Gita API integration & formatting
-│   └── types.ts        # TypeScript interfaces (Telegram, Slok, Env)
-├── test/
-│   └── index.spec.ts   # Vitest unit and integration test suite
-├── tsconfig.json       # TypeScript configuration
-├── wrangler.toml       # Cloudflare Workers configuration
-└── vitest.config.js    # Vitest configuration for Cloudflare Workers
+src/
+├── index.ts      # Worker router, webhook verification, admin endpoints
+├── handlers.ts   # Update, message, callback query, and inline query handlers
+├── keyboards.ts  # Inline keyboard builders (chapters, pagination, slok nav)
+├── proxy.ts      # Signed file proxy, path validation, media extraction
+├── session.ts    # Isolate-local 30-minute session store with TTL pruning
+├── slok.ts       # Chapter metadata, parsers, uniform randomizer, HTML formatter
+├── telegram.ts   # Telegram Bot API client (POST JSON, splitting, HTML escape)
+└── types.ts      # TypeScript interfaces
+test/
+└── index.spec.ts # Vitest + Cloudflare Workers pool test suite
 ```
 
 ## License
 
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for more details.
+MIT. See [LICENSE](LICENSE).
